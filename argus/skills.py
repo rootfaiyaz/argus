@@ -7,18 +7,78 @@ from pathlib import Path
 
 
 def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
-    """Minimal `key: value` frontmatter parser (no nested YAML)."""
+    """Parse the minimal YAML frontmatter Argus uses.
+
+    Supports single-line values and block scalars (`>`, `>-`, `|`, `|-`),
+    which is what agent-style SKILL.md files commonly use for multi-line
+    descriptions. Nested mappings are ignored: only top-level keys are read.
+    """
     if not text.startswith("---"):
         return {}, text
-    end = text.find("\n---", 3)
-    if end == -1:
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
         return {}, text
-    meta = {}
-    for line in text[3:end].strip().splitlines():
-        if ":" in line and not line.startswith(" "):
-            k, v = line.split(":", 1)
-            meta[k.strip()] = v.strip().strip('"').strip("'")
-    return meta, text[end + 4:].lstrip("\n")
+    end = next((i for i in range(1, len(lines)) if lines[i].strip() in ("---", "...")), None)
+    if end is None:
+        return {}, text
+
+    meta: dict[str, str] = {}
+    key: str | None = None
+    style: str | None = None
+    buf: list[str] = []
+
+    def flush() -> None:
+        nonlocal key, style, buf
+        if key is None:
+            return
+        if style == "literal":
+            value = "\n".join(buf).strip("\n")
+        else:
+            # Folded block: join lines with spaces, keep paragraph breaks.
+            paragraphs: list[str] = []
+            current: list[str] = []
+            for line in buf:
+                if line == "":
+                    if current:
+                        paragraphs.append(" ".join(current))
+                        current = []
+                else:
+                    current.append(line.strip())
+            if current:
+                paragraphs.append(" ".join(current))
+            value = "\n".join(paragraphs)
+        meta[key] = value
+        key, style, buf = None, None, []
+
+    for line in lines[1:end]:
+        if key is not None and style is not None and (
+            line.startswith(" ") or line.startswith("\t")
+        ):
+            buf.append(line.strip())
+            continue
+        if key is not None and style is not None and line.strip() == "":
+            buf.append("")
+            continue
+        if key is not None:
+            flush()
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or line.startswith((" ", "\t")):
+            continue
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        k = k.strip()
+        v = v.strip()
+        if v in (">", ">-", ">+", "|", "|-", "|+"):
+            key = k
+            style = "literal" if v.startswith("|") else "folded"
+            buf = []
+        else:
+            meta[k] = v.strip().strip('"').strip("'")
+    flush()
+
+    body = "\n".join(lines[end + 1:]).lstrip("\n")
+    return meta, body
 
 
 @dataclass

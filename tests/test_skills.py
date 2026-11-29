@@ -1,6 +1,39 @@
 from pathlib import Path
 
-from argus.skills import SkillLibrary
+from argus.skills import SkillLibrary, parse_frontmatter
+
+
+def test_frontmatter_folded_block_scalar():
+    text = (
+        "---\n"
+        "name: demo\n"
+        "description: >-\n"
+        "  First line of the description\n"
+        "  second line that should fold.\n"
+        "metadata:\n"
+        '  version: "1.0.0"\n'
+        "---\n"
+        "Body here.\n"
+    )
+    meta, body = parse_frontmatter(text)
+    assert meta["name"] == "demo"
+    assert meta["description"] == "First line of the description second line that should fold."
+    assert "version" not in meta
+    assert body.startswith("Body here.")
+
+
+def test_frontmatter_literal_block_scalar():
+    text = (
+        "---\n"
+        "name: demo\n"
+        "description: |\n"
+        "  line one\n"
+        "  line two\n"
+        "---\n"
+        "Body\n"
+    )
+    meta, _ = parse_frontmatter(text)
+    assert meta["description"] == "line one\nline two"
 
 
 def test_bundled_access_control_skill_is_discoverable():
