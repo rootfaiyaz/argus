@@ -107,8 +107,8 @@ flowchart TB
         end
 
         subgraph skills["Skills · progressive disclosure"]
-            BUND["bundled<br/>commit · web-recon"]
-            EXT["external<br/>ego-browser · access-control"]
+            BUND["bundled<br/>commit · web-recon · access-control"]
+            EXT["external<br/>ego-browser"]
         end
 
         BROWSER["ego-browser<br/>browser automation"]

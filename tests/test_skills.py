@@ -1,4 +1,16 @@
+from pathlib import Path
+
 from argus.skills import SkillLibrary
+
+
+def test_bundled_access_control_skill_is_discoverable():
+    bundled = Path(__file__).resolve().parent.parent / "argus" / "skills"
+    lib = SkillLibrary([bundled])
+    skill = lib.get("access-control-testing")
+    assert skill is not None
+    body = skill.body()
+    assert "horizontal" in body.lower()
+    assert "track" in body and "finding" in body
 
 
 def test_shared_skill_dirs_follow_symlinks_and_skip_hidden(tmp_path):

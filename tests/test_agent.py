@@ -156,6 +156,17 @@ def test_skills_and_memory(make_agent, workdir):
     assert "uses-make" in agent.conv.system_prompt
 
 
+def test_bundled_bac_skill_loads(make_agent):
+    agent, _ = make_agent([
+        reply(tool_calls=[call("load_skill", {"name": "access-control-testing"})]),
+        reply("loaded"),
+    ])
+    assert "access-control-testing" in agent.conv.system_prompt
+    agent.run_turn("load the access control skill")
+    results = [m["content"] for m in agent.conv.messages if m["role"] == "tool"]
+    assert "Access control testing" in results[0]
+
+
 def test_stream_accumulation():
     events = [
         {"prompt_progress": {"total": 10, "cache": 2, "processed": 10, "time_ms": 5}},
