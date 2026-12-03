@@ -361,6 +361,10 @@ long prompt you get a progress bar with speed and time left.
 - **Loop & truncation safety.** Anti-repetition sampling breaks verbatim loops; a tool call cut
   off at the token limit is rewritten to valid JSON (so the server can't 500 re-parsing it) and
   the model is told to retry smaller. Three failures in a row end the turn.
+- **Background tasks.** `bash(background=true)` starts a long command (nmap, ffuf, nuclei,
+  hashcat) detached and returns a task id immediately; `bash_output(id)` polls the new output
+  in bounded pages (~200 lines per call, with an `offset=N` hint when more is buffered) and
+  `kill=true` stops the task. Tasks are killed when Argus exits.
 - **Skills:** `skills/<name>/SKILL.md`, `.argus/skills/`, `~/.argus/skills/`, plus shared
   `~/.agents/skills` and `~/.claude/skills`. Only names/descriptions go in the prompt;
   `load_skill` loads the full body.
