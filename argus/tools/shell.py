@@ -25,6 +25,10 @@ PYTHON_WRITE_PATTERNS = re.compile(
 # each task keeps a bounded tail of output so a chatty scan can't grow memory.
 OUTPUT_CAP_CHARS = 200_000
 MAX_TASKS = 25
+# bash_output pages its reads: with a 32k context, one poll of a noisy burst
+# (nuclei -v, ffuf) must not swallow the window in a single tool result.
+READ_LINES = 200
+READ_CHARS = 16_000
 
 
 class BackgroundTask:
@@ -38,7 +42,7 @@ class BackgroundTask:
         self.chars = 0
         self.total_lines = 0     # lines ever appended
         self.dropped = 0         # lines evicted from the front of the buffer
-        self.read = 0            # lines already returned to the model
+        self.read = 0            # bash_output cursor: absolute count of lines delivered
         self.done = False
         self.killed = False
         threading.Thread(target=self._drain, daemon=True).start()
@@ -57,14 +61,6 @@ class BackgroundTask:
         self.proc.wait()
         with self.lock:
             self.done = True
-
-    def new_output(self) -> list[str]:
-        """Lines appended since the last call (the model polls sequentially)."""
-        with self.lock:
-            self.read = max(self.read, self.dropped)
-            new = self.lines[self.read - self.dropped:]
-            self.read = self.total_lines
-            return new
 
     def status(self) -> str:
         if self.killed:
@@ -183,26 +179,54 @@ def bash(ctx: ToolContext, command: str, timeout: int | None = None,
 
 
 @tool("bash_output",
-      "Read the new output of a background task started with bash(background=true). Returns the "
-      "task status and everything it printed since your last call. While the status is "
-      "[running] you can do other work and call again later; pass kill=true to stop the task.",
+      "Read output from a background task started with bash(background=true). Returns the task "
+      "status and the NEW output since your last call, paged: at most ~200 lines per call, and "
+      "when more is buffered the result ends with a 'bash_output(..., offset=N)' note — keep "
+      "calling (plain or with the given offset) until nothing is left. A plain call continues "
+      "where the last one stopped; an explicit offset re-reads from that line without moving "
+      "the cursor. kill=true stops the task.",
       {"id": {"type": "string", "description": "task id, e.g. bg-1"},
+       "offset": {"type": "integer",
+                  "description": "1-based line number to read from; omit to get new output "
+                                 "since your last call"},
+       "limit": {"type": "integer", "description": "max lines to return (default 200)"},
        "kill": {"type": "boolean", "description": "stop the task"}},
       ["id"], read_only=True)
-def bash_output(ctx: ToolContext, id: str, kill: bool = False) -> str:
+def bash_output(ctx: ToolContext, id: str, offset: int | None = None, limit: int | None = None,
+                kill: bool = False) -> str:
     t = _TASKS.get(id.strip())
     if t is None:
         raise ToolError(f"no background task '{id.strip()}'. Known: {', '.join(_TASKS) or 'none'}")
     if kill and not (t.done or t.killed):
         t.killed = True
         _kill(t.proc)
-    new = t.new_output()
-    out = "".join(new).rstrip()
+    # Absolute line numbers survive front-of-buffer eviction: line n lives at
+    # index n - 1 - dropped, and requests below the window clamp to its start.
+    with t.lock:
+        dropped, total, lines = t.dropped, t.total_lines, list(t.lines)
+        sequential = offset is None
+        abs_start = max(t.read + 1, dropped + 1) if sequential else max(1, offset)
+        abs_start = min(max(abs_start, dropped + 1), total + 1)
+        idx = abs_start - 1 - dropped
+        max_lines = limit if isinstance(limit, int) and limit > 0 else READ_LINES
+        picked: list[str] = []
+        chars = 0
+        while idx < len(lines) and len(picked) < max_lines:
+            line = lines[idx]
+            if picked and chars + len(line) > READ_CHARS:
+                break  # char guard; a single over-long line is still kept whole
+            picked.append(line)
+            chars += len(line)
+            idx += 1
+        if sequential:
+            t.read = max(t.read, dropped + idx)
+    out = "".join(picked).rstrip()
     parts = [t.status()]
-    if t.dropped and not out:
-        parts.append(f"(buffer holds the last {len(t.lines)} of {t.total_lines} lines)")
     if out:
         parts.append(out)
     elif not (t.done or t.killed):
         parts.append("(no new output yet — keep working and call again later)")
+    if idx < len(lines):
+        nxt = dropped + idx + 1
+        parts.append(f"... more output buffered — bash_output(id=\"{t.id}\", offset={nxt})")
     return "\n".join(parts)

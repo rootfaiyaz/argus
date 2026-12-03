@@ -117,9 +117,74 @@ def test_output_buffer_is_bounded():
                             stdout=subprocess.PIPE, text=True, start_new_session=True)
     t = shell.BackgroundTask("bg-cap", proc)
     wait_done(t)
-    t.new_output()
     assert t.chars <= shell.OUTPUT_CAP_CHARS + 600  # one over-long line is kept whole
     assert proc.returncode == 0
+
+
+# -- paging -------------------------------------------------------------------
+# A noisy burst (nuclei -v, ffuf) must not reach the model in one blob: reads
+# are bounded and continue from an offset hint while the cursor stays put.
+
+BURST = "awk 'BEGIN{for(i=1;i<=500;i++) print \"line-\" i}'"
+
+
+def paged_lines(out: str) -> list[str]:
+    """The output lines a chunk delivered (excludes status/hint lines)."""
+    return [line for line in out.splitlines() if line.startswith("line-")]
+
+
+def read_all_paged(ctx, task_id: str, max_reads: int = 10) -> list[str]:
+    """Follow the offset hints like the model would; return every chunk."""
+    import re
+    chunks, offset = [], None
+    for _ in range(max_reads):
+        out = bash_output(ctx, task_id, offset=offset)
+        chunks.append(out)
+        m = re.search(r"offset=(\d+)", out)
+        if not m:
+            break
+        offset = int(m.group(1))
+    return chunks
+
+
+def test_burst_is_paged_with_consistent_offsets(ctx):
+    bash(ctx, BURST, background=True)
+    wait_done(shell._TASKS["bg-1"])
+    chunks = read_all_paged(ctx, "bg-1")
+    assert len(chunks) == 3  # 500 lines / 200 per read
+    assert paged_lines(chunks[0])[0] == "line-1"
+    assert paged_lines(chunks[0])[-1] == "line-200"
+    assert paged_lines(chunks[1])[0] == "line-201"
+    assert paged_lines(chunks[2])[-1] == "line-500"
+    assert "more output buffered" not in chunks[2]  # last page has no hint
+
+
+def test_plain_call_continues_from_cursor(ctx):
+    bash(ctx, BURST, background=True)
+    wait_done(shell._TASKS["bg-1"])
+    first = paged_lines(bash_output(ctx, "bg-1"))
+    second = paged_lines(bash_output(ctx, "bg-1"))  # no offset: next unread chunk
+    assert first[0] == "line-1" and first[-1] == "line-200"
+    assert second[0] == "line-201" and second[-1] == "line-400"
+    assert not set(first) & set(second)  # no re-delivery
+
+
+def test_explicit_offset_does_not_move_cursor(ctx):
+    bash(ctx, BURST, background=True)
+    wait_done(shell._TASKS["bg-1"])
+    assert paged_lines(bash_output(ctx, "bg-1"))[-1] == "line-200"  # cursor -> 201
+    reread = paged_lines(bash_output(ctx, "bg-1", offset=1, limit=5))
+    assert reread == ["line-1", "line-2", "line-3", "line-4", "line-5"]  # random access
+    nxt = paged_lines(bash_output(ctx, "bg-1"))  # cursor untouched by the re-read
+    assert nxt[0] == "line-201"
+
+
+def test_limit_respects_requested_size(ctx):
+    bash(ctx, BURST, background=True)
+    wait_done(shell._TASKS["bg-1"])
+    out = bash_output(ctx, "bg-1", limit=3)
+    assert paged_lines(out) == ["line-1", "line-2", "line-3"]
+    assert "more output buffered" in out
 
 
 # -- registry + schema -----------------------------------------------------------
