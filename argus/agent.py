@@ -160,6 +160,14 @@ class Agent:
         self.engagement = Engagement(self.cfg.engagement_dir / f"{self.session_id}.json")
         self.ctx.engagement = self.engagement
 
+    def rebuild_client(self) -> None:
+        """Rebuild the client for the current cfg (backend/model/base) and reset
+        KV state. The caller starts a new session after: the prompt prefix and
+        any prompt cache are backend-specific."""
+        from argus.backends import make_client
+        self.client = make_client(self.cfg)
+        self.kv_enabled = None if self.cfg.kv_cache else False
+
     # -- persistence ---------------------------------------------------------
 
     def save(self) -> None:

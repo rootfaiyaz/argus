@@ -68,6 +68,13 @@ class StreamHandlers:
     on_tool_call_start: Callable[[str], None] = lambda name: None
 
 
+@dataclass
+class BackendInfo:
+    """What startup needs from a backend, regardless of which one it is."""
+    model: str
+    context_window: int | None = None  # None = unknown; skip the hard-limit shrink
+
+
 class ChatClient(Protocol):
     def chat(self, messages: list[dict], tools: list[dict], *, max_tokens: int,
              reasoning_effort: str, temperature: float, sampling: dict | None = None,
@@ -75,14 +82,22 @@ class ChatClient(Protocol):
 
     def count_tokens(self, text: str) -> int: ...
 
+    def health(self) -> bool: ...
+
+    def describe(self) -> BackendInfo: ...
+
 
 class ServerError(RuntimeError):
     pass
 
 
 class LlamaClient:
-    def __init__(self, base_url: str, timeout: float = 3600.0):
+    def __init__(self, base_url: str, timeout: float = 3600.0,
+                 template_kwargs: dict | None = None):
         self.base_url = base_url.rstrip("/")
+        # Extra chat-template kwargs (e.g. {"enable_thinking": true} for Qwen),
+        # merged alongside reasoning_effort on every request.
+        self.template_kwargs = template_kwargs or {}
         # Long read timeout: a cold 64k prompt took ~20 min on the M4.
         self.http = httpx.Client(timeout=httpx.Timeout(timeout, connect=10.0))
 
@@ -94,6 +109,13 @@ class LlamaClient:
 
     def props(self) -> dict:
         return self.http.get(f"{self.base_url}/props").json()
+
+    def describe(self) -> BackendInfo:
+        """Model name and context window, read from the server's /props."""
+        props = self.props()
+        model = props.get("model_path", "").rsplit("/", 1)[-1].removesuffix(".gguf")
+        n_ctx = props.get("default_generation_settings", {}).get("n_ctx", 0)
+        return BackendInfo(model=model, context_window=n_ctx or None)
 
     def count_tokens(self, text: str) -> int:
         r = self.http.post(f"{self.base_url}/tokenize", json={"content": text})
@@ -136,7 +158,7 @@ class LlamaClient:
             "id_slot": 0,
             "max_tokens": max_tokens,
             "temperature": temperature,
-            "chat_template_kwargs": {"reasoning_effort": reasoning_effort},
+            "chat_template_kwargs": {"reasoning_effort": reasoning_effort, **self.template_kwargs},
             # Sampler params don't affect the cached prompt prefix.
             **(sampling or {}),
         }

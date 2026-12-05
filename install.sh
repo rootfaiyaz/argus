@@ -138,11 +138,20 @@ if [[ ! -f "$CONFIG" ]]; then
   cat > "$CONFIG" <<'TOML'
 # Argus config — see README for all keys. Env vars (ARGUS_URL, ARGUS_PROFILE, …)
 # and CLI flags override these.
+backend = "llama"           # "llama" (local, default) | "openai" | "anthropic"
 server_url = "http://localhost:8010"
 profile = "coding"          # or "pentest"
 # reasoning_effort = "low"
 kv_cache = true
 kv_dir = "~/.argus/kv"      # must match llama-server --slot-save-path
+
+# Remote backends (opt-in). The llama backend ignores these.
+# Prefer the ARGUS_API_KEY env var over writing a key here.
+# backend = "openai"
+# model = "gpt-4o"          # required for openai/anthropic
+# api_base = "https://api.openai.com/v1"   # or http://localhost:11434/v1 (Ollama), etc.
+# api_key = ""              # better: export ARGUS_API_KEY=...
+# context_window = 128000   # lets Argus size its context budget to the remote model
 TOML
   ok "wrote default config $CONFIG"
 else

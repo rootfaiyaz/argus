@@ -27,9 +27,11 @@ budget most harnesses would consider too small.
 
 ## Why Argus
 
-- **100% local, 100% private.** Everything runs against a local `llama-server`. Nothing
-  leaves your machine — ideal for proprietary code and for authorized pentest engagements where
-  sending target data to a third-party API is a non-starter.
+- **100% local, 100% private by default.** Out of the box everything runs against a local
+  `llama-server`. Nothing leaves your machine — ideal for proprietary code and for authorized
+  pentest engagements where sending target data to a third-party API is a non-starter. Remote
+  backends (OpenAI-compatible APIs, native Claude) are available but strictly opt-in — see
+  [Backends](#backends).
 - **Runs on smaller machines.** Argus targets a compact, quantized model and a modest context
   window, so it's meant to run on everyday hardware rather than requiring a big GPU rig. Use a
   smaller or larger quant to fit whatever memory you have.
@@ -305,6 +307,64 @@ llama-server -m <model.gguf> -c 100000 -np 1 -ngl 99 -fa on -ctk q8_0 -ctv q8_0 
 The helper honors `ARGUS_PORT`, `ARGUS_CTX`, `ARGUS_KV_DIR` and passes extra args through. Point
 Argus at a non-default host with `ARGUS_URL`.
 
+#### A different local model (e.g. Qwen)
+
+Argus reads the model name and context size from the server, so running a different GGUF needs
+**no change to Argus** — just point `argus-serve` at it:
+
+```sh
+argus-serve ~/models/Qwen3-30B-Q4_K_M.gguf
+```
+
+Keep `--jinja` on (it's in the helper). If the model's chat template has its own thinking toggle
+(Qwen uses `enable_thinking`), pass it through with `chat_template_kwargs` in your config:
+
+```toml
+chat_template_kwargs = { enable_thinking = true }
+```
+
+## Backends
+
+Argus talks to one of three backends, chosen with `backend` in config, the `ARGUS_BACKEND` env
+var, or `--backend`. **`llama` is the default and keeps Argus 100% local;** the others are opt-in
+and send your prompts to a remote or self-hosted API.
+
+| Backend | What it is | Model | KV persistence |
+|---|---|---|---|
+| `llama` | Local llama.cpp `llama-server` | read from the server | ✅ save/restore on disk |
+| `openai` | Any OpenAI-compatible `/v1/chat/completions` server | `model` required | server-side only |
+| `anthropic` | Native Claude Messages API (thinking, tools) | `model` required | server-side only |
+
+**OpenAI-compatible** (`backend = "openai"`) covers OpenAI, Ollama, vLLM, LM Studio, OpenRouter
+and self-hosted servers. Set `api_base` to the server and `ARGUS_API_KEY` to the key (local
+servers like Ollama/LM Studio need no key):
+
+```sh
+# OpenAI
+ARGUS_BACKEND=openai ARGUS_MODEL=gpt-4o ARGUS_API_KEY=sk-... argus
+# Ollama (local, keyless)
+ARGUS_BACKEND=openai ARGUS_API_BASE=http://localhost:11434/v1 ARGUS_MODEL=qwen2.5 argus
+# OpenRouter
+ARGUS_BACKEND=openai ARGUS_API_BASE=https://openrouter.ai/api/v1 ARGUS_MODEL=... ARGUS_API_KEY=sk-or-... argus
+```
+
+**Native Claude** (`backend = "anthropic"`) uses the Messages API directly, with extended
+thinking mapped from `--effort` and tool-calling:
+
+```sh
+ARGUS_BACKEND=anthropic ARGUS_MODEL=claude-3-7-sonnet-latest ARGUS_API_KEY=sk-ant-... argus
+```
+
+API keys resolve **env-first**: `ARGUS_API_KEY`, then the provider's own var (`OPENAI_API_KEY` /
+`ANTHROPIC_API_KEY`), then `api_key` in config — so you can keep keys out of files. Set
+`context_window` so Argus sizes its context budget to the remote model. Switch at runtime with
+`/backend` and `/model` (each starts a fresh session, since the prompt prefix and cache are
+backend-specific).
+
+> **llama-only features.** KV-cache save/restore to disk, the DRY/repeat anti-loop samplers, and
+> `reasoning_effort` via the chat template are specific to llama.cpp. On remote backends Argus
+> relies on the provider's own server-side prompt caching, and the KV indicator shows `off`.
+
 ## Use
 
 ```sh
@@ -329,6 +389,7 @@ interrupts a reply, Ctrl-O expands thinking, and Ctrl-D exits (the session is sa
 | `/new` | start a fresh session (the current one stays saved) |
 | `/rename <title>` · `/delete <n\|id>` | manage sessions |
 | `/profile [name]` | show or switch role preset (starts a new session) |
+| `/backend [name]` · `/model [id]` | show or switch backend / model (starts a new session) |
 | `/effort <level>` | reasoning effort: none … max |
 | `/context` · `/compact` | context usage · summarize now |
 | `/skills` · `/memory` | list skills and memories |
@@ -441,6 +502,7 @@ checks. Contributions here are especially welcome — see [Contributing](#contri
 ## Config — `~/.argus/config.toml`
 
 ```toml
+backend = "llama"           # "llama" (local) | "openai" | "anthropic"
 server_url = "http://localhost:8010"
 soft_limit = 32000
 hard_limit = 48000
@@ -448,13 +510,25 @@ tool_output_max_tokens = 8000
 max_output_tokens = 4096    # backstop for runaway generation
 reasoning_effort = "low"
 profile = "coding"          # or "pentest"
-# Anti-repetition sampling:
+# Anti-repetition sampling (llama backend):
 repeat_penalty = 1.1
 dry_multiplier = 0.8        # DRY sampler; 0 disables it
 kv_cache = true
 kv_dir = "~/.argus/kv"     # must match llama-server --slot-save-path
 kv_keep = 3
+# Extra chat-template kwargs for the llama backend (e.g. Qwen thinking):
+# chat_template_kwargs = { enable_thinking = true }
+
+# Remote backends (opt-in; the llama backend ignores these — see Backends):
+# backend = "openai"
+# model = "gpt-4o"           # required for openai/anthropic
+# api_base = "https://api.openai.com/v1"   # or http://localhost:11434/v1 (Ollama), etc.
+# api_key = ""               # better: export ARGUS_API_KEY=...
+# context_window = 128000    # size Argus's context budget to the remote model
 ```
+
+Every key can be set with an `ARGUS_*` env var (`ARGUS_BACKEND`, `ARGUS_MODEL`, `ARGUS_API_BASE`,
+`ARGUS_API_KEY`, `ARGUS_CONTEXT_WINDOW`, …), which overrides the file; CLI flags override env.
 
 ## Contributing
 
