@@ -11,6 +11,12 @@ HOME_DIR = Path.home() / ".argus"
 
 EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
+# LLM backends Argus can talk to. "llama" is a local llama.cpp server (the
+# default, fully local, with KV-cache persistence); "openai" is any
+# OpenAI-compatible /v1/chat/completions server (OpenAI, Ollama, vLLM, LM Studio,
+# OpenRouter, self-hosted); "anthropic" is the native Claude Messages API.
+BACKENDS = ("llama", "openai", "anthropic")
+
 # Environment variable -> Config field. Env overrides the config file; CLI flags
 # (applied in __main__) override env. Values are coerced to the field's type.
 ENV_PREFIX = "ARGUS_"
@@ -23,12 +29,30 @@ ENV_MAP = {
     "ARGUS_SOFT_LIMIT": "soft_limit",
     "ARGUS_HARD_LIMIT": "hard_limit",
     "ARGUS_BASH_TIMEOUT": "bash_timeout",
+    "ARGUS_BACKEND": "backend",
+    "ARGUS_MODEL": "model",
+    "ARGUS_API_BASE": "api_base",
+    "ARGUS_API_KEY": "api_key",
+    "ARGUS_CONTEXT_WINDOW": "context_window",
 }
 
 
 @dataclass
 class Config:
+    # Which LLM backend to use (see BACKENDS). Default is a local llama-server,
+    # so an existing install is unchanged and stays 100% local; the others are
+    # opt-in and reach a remote/self-hosted API.
+    backend: str = "llama"
     server_url: str = "http://localhost:8010"
+    # Remote-backend settings (ignored by the llama backend, which reads its model
+    # from the server and needs no key). api_base defaults per-backend when empty.
+    # Prefer the ARGUS_API_KEY env var over putting a key in this file.
+    api_base: str = ""
+    api_key: str = ""
+    model: str = ""
+    # Remote context window (tokens) for the hard-limit auto-shrink; 0 = leave the
+    # configured limits as-is. The llama backend reads this from the server.
+    context_window: int = 0
     # Context budget (tokens). Past the soft limit the session is compacted
     # before the next turn; the hard limit is never sent to the server.
     soft_limit: int = 32_000
@@ -73,6 +97,9 @@ class Config:
     # Saved KV caches to keep on disk. Each is ~350 MB of model checkpoints
     # plus ~60 KB per token (a 30k-token session is ~2 GB).
     kv_keep: int = 3
+    # Extra kwargs merged into the llama chat template (e.g. {"enable_thinking":
+    # true} for Qwen). Ignored by the openai/anthropic backends.
+    chat_template_kwargs: dict = field(default_factory=dict)
 
     @property
     def skills_dirs(self) -> list[Path]:
@@ -138,6 +165,8 @@ def load_config(path: Path | None = None) -> Config:
     apply_env(cfg, os.environ)
     if cfg.reasoning_effort not in EFFORT_LEVELS:
         raise ValueError(f"reasoning_effort must be one of {EFFORT_LEVELS}")
+    if cfg.backend not in BACKENDS:
+        raise ValueError(f"backend must be one of {BACKENDS}")
     from argus.profiles import PROFILES
     if cfg.profile not in PROFILES:
         raise ValueError(f"profile must be one of {tuple(PROFILES)}")

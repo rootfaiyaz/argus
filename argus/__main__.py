@@ -23,8 +23,9 @@ from rich.text import Text
 
 from argus import __version__
 from argus.agent import Agent
-from argus.client import LlamaClient, ServerError
-from argus.config import EFFORT_LEVELS, load_config
+from argus.backends import make_client
+from argus.client import ServerError
+from argus.config import BACKENDS, EFFORT_LEVELS, load_config
 from argus.permissions import Permissions
 from argus.profiles import PROFILES, get_profile
 from argus.ui import THEME, TerminalUI, fmt_k, fmt_secs, prefill_rate
@@ -37,6 +38,8 @@ COMMANDS = {
     "rename": "rename the current session: /rename <title>",
     "delete": "delete a saved session: /delete <number|id>",
     "profile": f"show or switch role preset, starts a new session ({', '.join(PROFILES)})",
+    "backend": f"show or switch LLM backend, starts a new session ({', '.join(BACKENDS)})",
+    "model": "show or set the model id (openai/anthropic), starts a new session",
     "effort": f"show or set reasoning effort ({', '.join(EFFORT_LEVELS)})",
     "context": "show context usage",
     "compact": "summarize and restart the context now",
@@ -242,6 +245,40 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
             agent.profile = get_profile(arg)
             agent.new_session()  # the system prompt is frozen per session
             console.print(f"  [ok]Switched to[/] [accent]{arg}[/] [muted]profile — new session started.[/]")
+    elif cmd == "backend":
+        if not arg:
+            model = agent.cfg.model or "(from server)"
+            console.print(f"  Backend: [accent]{agent.cfg.backend}[/] "
+                          f"[muted]model {model} ({', '.join(BACKENDS)})[/]")
+        elif arg not in BACKENDS:
+            console.print(f"  [err]Unknown backend. Choose: {', '.join(BACKENDS)}[/]")
+        else:
+            prev = agent.cfg.backend
+            agent.save()
+            agent.cfg.backend = arg
+            try:
+                agent.rebuild_client()
+                if not agent.client.health():
+                    raise ServerError("backend not reachable")
+            except (ValueError, ServerError) as e:
+                agent.cfg.backend = prev
+                agent.rebuild_client()
+                console.print(f"  [err]Could not switch to {arg}: {e}[/] [muted]staying on {prev}.[/]")
+            else:
+                agent.new_session()  # prefix + cache are backend-specific
+                console.print(f"  [ok]Switched to[/] [accent]{arg}[/] [muted]backend — new session started.[/]")
+    elif cmd == "model":
+        if not arg:
+            console.print(f"  Model: [accent]{agent.cfg.model or '(from server)'}[/]")
+        elif agent.cfg.backend == "llama":
+            console.print("  [muted]The llama backend uses whatever model the server loaded; "
+                          "point argus-serve at a different GGUF to change it.[/]")
+        else:
+            agent.save()
+            agent.cfg.model = arg
+            agent.rebuild_client()
+            agent.new_session()
+            console.print(f"  [ok]Model set to[/] [accent]{arg}[/] [muted]— new session started.[/]")
     elif cmd == "context":
         c = agent.conv
         console.print(f"  Context ~{c.tokens:,} tokens · soft limit {agent.cfg.soft_limit:,} · "
@@ -325,6 +362,9 @@ def main() -> None:
     ap.add_argument("-r", "--resume", nargs="?", const="", metavar="ID",
                     help="resume a session by id/number, or pick from a list")
     ap.add_argument("--url", help="llama-server URL (default from config)")
+    ap.add_argument("--backend", choices=list(BACKENDS), help="LLM backend (default from config)")
+    ap.add_argument("--model", help="model id for the openai/anthropic backend")
+    ap.add_argument("--api-base", dest="api_base", help="base URL for the openai/anthropic backend")
     ap.add_argument("--effort", choices=EFFORT_LEVELS, help="reasoning effort")
     ap.add_argument("--profile", choices=list(PROFILES), help="role preset (default from config)")
     ap.add_argument("--config", type=Path, help="config file (default ~/.argus/config.toml)")
@@ -334,18 +374,29 @@ def main() -> None:
     cfg = load_config(args.config)
     if args.url:
         cfg.server_url = args.url
+    if args.backend:
+        cfg.backend = args.backend
+    if args.model:
+        cfg.model = args.model
+    if args.api_base:
+        cfg.api_base = args.api_base
     if args.effort:
         cfg.reasoning_effort = args.effort
     if args.profile:
         cfg.profile = args.profile
 
     console = Console(highlight=False, theme=THEME)
-    client = LlamaClient(cfg.server_url)
-    if not client.health():
-        console.print(f"[err]llama-server is not reachable at {cfg.server_url}[/]")
+    try:
+        client = make_client(cfg)
+    except ValueError as e:
+        console.print(f"[err]{e}[/]")
         sys.exit(1)
-    props = client.props()
-    n_ctx = props.get("default_generation_settings", {}).get("n_ctx", 0)
+    if not client.health():
+        where = cfg.server_url if cfg.backend == "llama" else (cfg.api_base or f"the {cfg.backend} API")
+        console.print(f"[err]{cfg.backend} backend is not reachable at {where}[/]")
+        sys.exit(1)
+    info = client.describe()
+    n_ctx = info.context_window or 0
     if n_ctx and cfg.hard_limit > n_ctx:
         cfg.hard_limit = n_ctx - cfg.max_output_tokens
         cfg.soft_limit = min(cfg.soft_limit, cfg.hard_limit)
@@ -379,7 +430,7 @@ def main() -> None:
         console.print(f"  [muted]session {agent.session_id} · continue with: argus -r {agent.session_id}[/]")
         return
 
-    model = props.get("model_path", "").rsplit("/", 1)[-1].removesuffix(".gguf")
+    model = info.model or "(unknown)"
     prof = agent.profile.name
     extra = [f"profile: {'[warn]' + prof + ' — authorized engagement[/]' if prof == 'pentest' else prof}",
              f"kv cache: {'[muted]off[/]' if agent.kv_enabled is False else '[ok]auto[/] [muted](needs --slot-save-path)[/]'}"]
