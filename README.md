@@ -12,13 +12,13 @@
 > connect OpenAI, Claude, Ollama, vLLM, LM Studio, OpenRouter or any self-hosted server. See
 > [Backends](#backends).
 
+![Argus terminal UI — banner, colorized recon output, findings, and the context/effort status bar](docs/screenshot.png)
+
 Designed by **Faiyaz Ahmad** — [youtube.com/c/BePracticalTech](https://youtube.com/c/BePracticalTech)
 
 > 🧩 **Open source & early.** Argus is open for anyone to use, fork, and contribute to — issues
 > and pull requests are welcome. It's actively evolving, so expect rough edges and frequent
 > improvements. See [Contributing](#contributing).
-
-![Argus terminal UI — banner, colorized recon output, findings, and the context/effort status bar](docs/screenshot.png)
 
 ---
 
