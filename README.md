@@ -19,11 +19,17 @@ Designed by **Faiyaz Ahmad** — [youtube.com/c/BePracticalTech](https://youtube
 ---
 
 Argus — the hundred-eyed watchman — is a terminal agent that runs **entirely on your
-machine**. No API keys, no cloud, no telemetry: your code, your targets, and every token of
-every conversation stay on the box. It's **designed to run on smaller machines with a small
-context window**, yet tuned to work with **high precision** — the whole harness exists to get a
-genuinely capable coding and security-testing agent out of a compact local model and a context
-budget most harnesses would consider too small.
+machine** by default. No API keys, no cloud, no telemetry: your code, your targets, and every
+token of every conversation stay on the box. It's **designed to run on smaller machines with a
+small context window**, yet tuned to work with **high precision** — the whole harness exists to
+get a genuinely capable coding and security-testing agent out of a compact local model and a
+context budget most harnesses would consider too small.
+
+It ships tuned for `Inkling-2-Mini`, but it isn't locked to it: run **other local models** through
+llama.cpp (e.g. **Qwen4**), or — when you want to — connect it to **other LLM providers** such as
+**OpenAI**, **Anthropic (Claude)**, **Ollama**, **vLLM**, **LM Studio**, **OpenRouter**, or any
+OpenAI-compatible / self-hosted server. The local llama backend stays the default, so this is
+strictly opt-in. See **[Backends](#backends)** for how to integrate each one.
 
 ## Why Argus
 
@@ -169,10 +175,11 @@ flowchart TB
 
 | | |
 |---|---|
-| **Model** | `Inkling-2-Mini` (GGUF, e.g. `Inkling-2-Mini-UD-IQ3_XXS.gguf`) |
+| **Model** | `Inkling-2-Mini` (GGUF, e.g. `Inkling-2-Mini-UD-IQ3_XXS.gguf`) by default |
 | **Runtime** | [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server` (OpenAI-compatible API) |
 | **Context** | served at 100k; Argus compacts at 32k and hard-stops at 48k |
 | **Quantization** | `IQ3_XXS` weights + `q8_0` KV cache (flash-attention enabled); pick a smaller or larger quant to match your memory |
+| **Other models** | any GGUF via llama.cpp (e.g. **Qwen4**), or remote providers — OpenAI, Claude, Ollama, vLLM, LM Studio, OpenRouter, self-hosted — see [Backends](#backends) |
 
 ## Requirements
 
@@ -307,13 +314,13 @@ llama-server -m <model.gguf> -c 100000 -np 1 -ngl 99 -fa on -ctk q8_0 -ctv q8_0 
 The helper honors `ARGUS_PORT`, `ARGUS_CTX`, `ARGUS_KV_DIR` and passes extra args through. Point
 Argus at a non-default host with `ARGUS_URL`.
 
-#### A different local model (e.g. Qwen)
+#### A different local model (e.g. Qwen4)
 
 Argus reads the model name and context size from the server, so running a different GGUF needs
 **no change to Argus** — just point `argus-serve` at it:
 
 ```sh
-argus-serve ~/models/Qwen3-30B-Q4_K_M.gguf
+argus-serve ~/models/Qwen4-35B-Q4_K_M.gguf
 ```
 
 Keep `--jinja` on (it's in the helper). If the model's chat template has its own thinking toggle
