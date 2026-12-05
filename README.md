@@ -6,7 +6,11 @@
 
 # Argus 👁
 
-**A fully local, private coding & pentest agent — designed around `Inkling-2-Mini` on llama.cpp.**
+**A fully local, private coding & pentest agent, built on llama.cpp.**
+
+> ⚡ **Argus now supports Qwen4 and other LLM providers** — run any local model via llama.cpp, or
+> connect OpenAI, Claude, Ollama, vLLM, LM Studio, OpenRouter or any self-hosted server. See
+> [Backends](#backends).
 
 Designed by **Faiyaz Ahmad** — [youtube.com/c/BePracticalTech](https://youtube.com/c/BePracticalTech)
 
@@ -25,11 +29,11 @@ small context window**, yet tuned to work with **high precision** — the whole 
 get a genuinely capable coding and security-testing agent out of a compact local model and a
 context budget most harnesses would consider too small.
 
-It ships tuned for `Inkling-2-Mini`, but it isn't locked to it: run **other local models** through
-llama.cpp (e.g. **Qwen4**), or — when you want to — connect it to **other LLM providers** such as
-**OpenAI**, **Anthropic (Claude)**, **Ollama**, **vLLM**, **LM Studio**, **OpenRouter**, or any
-OpenAI-compatible / self-hosted server. The local llama backend stays the default, so this is
-strictly opt-in. See **[Backends](#backends)** for how to integrate each one.
+Argus works with **any model** — run **local models** through llama.cpp (**Qwen4** or any other
+GGUF), or, when you want to, connect **other LLM providers** such as **OpenAI**, **Anthropic
+(Claude)**, **Ollama**, **vLLM**, **LM Studio**, **OpenRouter**, or any OpenAI-compatible /
+self-hosted server. Running fully local stays the default, so remote providers are strictly
+opt-in. See **[Backends](#backends)** for how to integrate each one.
 
 ## Why Argus
 
@@ -45,11 +49,12 @@ strictly opt-in. See **[Backends](#backends)** for how to integrate each one.
   spends it carefully — frozen prompt prefix, early compaction while the cache is warm, capped and
   pageable tool output, and a durable out-of-context tracker — so answers stay accurate and
   focused instead of drifting as context fills.
-- **Designed around Inkling-2-Mini, not bolted on.** Most agents assume a frontier model
+- **Designed around small local models, not bolted on.** Most agents assume a frontier model
   behind a cloud API. Argus is built for the *opposite* case: a small quantized model where
   prompt processing is the bottleneck. Every design choice — append-only history, a frozen
   system prompt, KV-cache save/restore — exists to keep the prompt cache warm so the model
-  responds in seconds instead of minutes.
+  responds in seconds instead of minutes. (Larger local models and remote providers work too —
+  see [Backends](#backends).)
 - **One model, two jobs.** A **coding** profile for everyday software work and a **pentest**
   profile for authorized security engagements, both from the same local model.
 
