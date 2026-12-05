@@ -3,10 +3,41 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, Protocol
 
 import httpx
+
+from argus.config import EFFORT_LEVELS
+
+# Rank each effort so we can pick the closest one a model's template accepts.
+# "off" is a common template spelling for "no reasoning" (== our "none").
+_EFFORT_RANK = {level: i for i, level in enumerate(EFFORT_LEVELS)}
+_EFFORT_RANK["off"] = _EFFORT_RANK["none"]
+
+
+def _parse_supported_efforts(error_text: str) -> list[str]:
+    """Pull the allowed efforts out of a chat-template error like
+    'Unexpected reasoning effort medium. Supported efforts are xhigh, high, low and off.'
+    Returns [] if the message isn't that kind of error."""
+    if "reasoning effort" not in error_text.lower():
+        return []
+    m = re.search(r"[Ss]upported efforts? (?:are|is)\s+([^.\"\\]+)", error_text)
+    if not m:
+        return []
+    parts = re.split(r",|\band\b|\bor\b", m.group(1))
+    return [p.strip().strip("'\"") for p in parts if p.strip()]
+
+
+def _closest_effort(requested: str, supported: list[str]) -> str:
+    """Nearest supported effort to the requested one, by rank; ties favor less effort."""
+    ranked = [(s, _EFFORT_RANK[s]) for s in supported if s in _EFFORT_RANK]
+    if not ranked:
+        return supported[0] if supported else requested
+    target = _EFFORT_RANK.get(requested, _EFFORT_RANK["low"])
+    ranked.sort(key=lambda sr: (abs(sr[1] - target), sr[1]))
+    return ranked[0][0]
 
 
 @dataclass
@@ -98,6 +129,9 @@ class LlamaClient:
         # Extra chat-template kwargs (e.g. {"enable_thinking": true} for Qwen),
         # merged alongside reasoning_effort on every request.
         self.template_kwargs = template_kwargs or {}
+        # Learned once from a template error: the efforts this model accepts. We
+        # then clamp to the closest supported value instead of crashing again.
+        self._supported_efforts: list[str] | None = None
         # Long read timeout: a cold 64k prompt took ~20 min on the M4.
         self.http = httpx.Client(timeout=httpx.Timeout(timeout, connect=10.0))
 
@@ -149,6 +183,25 @@ class LlamaClient:
     def chat(self, messages, tools, *, max_tokens, reasoning_effort, temperature,
              sampling=None, handlers=None) -> ChatResult:
         handlers = handlers or StreamHandlers()
+        ctk = {"reasoning_effort": reasoning_effort, **self.template_kwargs}
+        # If we've already learned what this model's template accepts, clamp up
+        # front so we never re-trigger the error.
+        if self._supported_efforts and ctk.get("reasoning_effort") not in self._supported_efforts:
+            ctk["reasoning_effort"] = _closest_effort(ctk["reasoning_effort"], self._supported_efforts)
+        try:
+            return self._send(messages, tools, max_tokens, temperature, ctk, sampling, handlers)
+        except ServerError as e:
+            # Some templates (e.g. Qwen) accept only a subset of effort levels and
+            # raise a 500 otherwise. Learn the supported set and retry once with
+            # the closest value, before any output has streamed.
+            supported = _parse_supported_efforts(str(e))
+            if not supported or ctk.get("reasoning_effort") in supported:
+                raise
+            self._supported_efforts = supported
+            ctk = {**ctk, "reasoning_effort": _closest_effort(ctk["reasoning_effort"], supported)}
+            return self._send(messages, tools, max_tokens, temperature, ctk, sampling, handlers)
+
+    def _send(self, messages, tools, max_tokens, temperature, ctk, sampling, handlers) -> ChatResult:
         body = {
             "messages": messages,
             "tools": tools or None,
@@ -158,7 +211,7 @@ class LlamaClient:
             "id_slot": 0,
             "max_tokens": max_tokens,
             "temperature": temperature,
-            "chat_template_kwargs": {"reasoning_effort": reasoning_effort, **self.template_kwargs},
+            "chat_template_kwargs": ctk,
             # Sampler params don't affect the cached prompt prefix.
             **(sampling or {}),
         }

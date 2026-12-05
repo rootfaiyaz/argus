@@ -335,6 +335,13 @@ Keep `--jinja` on (it's in the helper). If the model's chat template has its own
 chat_template_kwargs = { enable_thinking = true }
 ```
 
+**Reasoning effort across templates.** Argus's effort scale is `none/minimal/low/medium/high/
+xhigh/max`, but some templates accept only a subset (Qwen4, for example, allows `off/low/high/
+xhigh`). If the model rejects the effort Argus sends, Argus reads the supported set from the
+error, retries with the closest allowed value, and remembers it for the session — so `/effort`
+still works where the model supports the full range, and never crashes where it doesn't. You can
+also pin a fixed value with `chat_template_kwargs = { reasoning_effort = "low" }`.
+
 ## Backends
 
 Argus talks to one of three backends, chosen with `backend` in config, the `ARGUS_BACKEND` env
