@@ -15,6 +15,7 @@ from argus.client import ChatClient, ChatResult, Progress, StreamHandlers
 from argus.config import Config
 from argus.context import COMPACT_PROMPT, Conversation, OutputStore, truncate_output
 from argus.engagement import Engagement
+from argus.journal import Journal
 from argus.memory import Memory
 from argus.permissions import Permissions
 from argus.profiles import Profile, get_profile
@@ -131,6 +132,19 @@ class Agent:
         self.tools = all_tools()
         self.tool_schemas = [t.schema() for t in self.tools.values()]
         self.ctx = ToolContext(cfg, self.outputs, self.skills, self.memory)
+        self.ctx.agent = self  # lets the delegate tool spawn workers
+        self.workers: dict[str, object] = {}
+        # Set by spawn_worker; the loop yields the turn back to the prompt after a
+        # launch so the REPL stays interactive while the worker runs in the background.
+        self._just_launched_worker: str | None = None
+        # Workers that have finished but whose result hasn't been handed back to the
+        # orchestrator yet. The REPL drains this (take_finished_workers) and runs a
+        # continuation turn, so the engagement proceeds without the operator asking.
+        self._finished_workers: list[str] = []
+        self._finished_lock = threading.Lock()
+        # Set by the REPL: called (with the worker id) from the worker thread the
+        # instant it finishes, so a blocking prompt can wake and pick up the result.
+        self.on_worker_done = None
         self.profile = get_profile(cfg.profile)
         # Profile baseline effort unless config/env set one explicitly; a CLI
         # --effort still overrides this (applied in __main__ after construction).
@@ -141,6 +155,11 @@ class Agent:
         self._save_lock = threading.Lock()
         self._kv_thread: threading.Thread | None = None
         self._broken_calls: set[str] = set()
+        # Set to interrupt the current turn: the streaming model call checks it per
+        # chunk (aborting generation), and the loop bails between steps. Cleared at
+        # the start of every turn. The TUI sets it from a key binding; the rich REPL
+        # uses KeyboardInterrupt instead.
+        self.interrupt = threading.Event()
         self.new_session()
 
     def new_session(self) -> None:
@@ -159,6 +178,8 @@ class Agent:
     def _open_engagement(self) -> None:
         self.engagement = Engagement(self.cfg.engagement_dir / f"{self.session_id}.json")
         self.ctx.engagement = self.engagement
+        self.journal = Journal(self.cfg.journal_dir / f"{self.session_id}.json")
+        self.ctx.journal = self.journal
 
     def rebuild_client(self) -> None:
         """Rebuild the client for the current cfg (backend/model/base) and reset
@@ -167,6 +188,92 @@ class Agent:
         from argus.backends import make_client
         self.client = make_client(self.cfg)
         self.kv_enabled = None if self.cfg.kv_cache else False
+
+    # -- delegation (background workers) -------------------------------------
+
+    def spawn_worker(self, task: str, scope: str = "", continue_from: str = "",
+                     name: str = "") -> str:
+        """Start one background worker for a scoped sub-task. Refused (not queued)
+        if a worker is already running — only slot 1 is available. With continue_from,
+        the new worker is seeded with a stopped worker's handoff so it resumes instead
+        of restarting. `name` is the model's chosen codename for the worker (reflecting
+        the task); it falls back to a random callsign if missing/unusable."""
+        active = [w for w in self.workers.values() if w.state == "running"]
+        if active:
+            return (f"A worker is already running ({active[0].id}). Only one runs at a "
+                    f"time — wait for it or call worker_status('{active[0].id}').")
+        seed = ""
+        if continue_from:
+            prev = self.workers.get(continue_from)
+            if prev is None:
+                return (f"No worker '{continue_from}' to continue from. "
+                        f"Known: {', '.join(self.workers) or 'none'}")
+            seed = prev.handoff_seed()
+        from argus.worker import Worker
+        w = Worker(self, task, scope, seed=seed, name=name)
+        w.on_done = self._worker_finished
+        self.workers[w.id] = w
+        w.start()
+        self._just_launched_worker = w.id  # tells the loop to yield the turn
+        cont = f" (continuing {continue_from})" if continue_from else ""
+        return (f"Worker {w.id} started on slot 1 (background){cont}: {task[:80]}. "
+                f"Call worker_status('{w.id}') to check progress or collect the result.")
+
+    def stop_worker(self, wid: str = "") -> str:
+        """Signal a worker to wind down (cooperative — it wraps up at its next step).
+        With no id, stops the one that's currently running."""
+        if not self.workers:
+            return "No workers have been delegated yet."
+        if wid:
+            w = self.workers.get(wid)
+            if w is None:
+                return f"No worker '{wid}'. Known workers: {', '.join(self.workers)}"
+        else:
+            w = next((x for x in self.workers.values() if x.state == "running"), None)
+            if w is None:
+                return "No worker is currently running."
+        if w.state != "running":
+            return f"Worker {w.id} isn't running (state: {w.state}) — nothing to stop."
+        w.stop()
+        return (f"Signaled {w.id} to stop. It finishes its current step, then hands back "
+                f"a report — resume later with delegate(..., continue_from='{w.id}') if useful.")
+
+    def _worker_finished(self, wid: str) -> None:
+        """Queue a just-finished worker for hand-back and wake the REPL. Runs on the
+        worker thread, so it only touches thread-safe state and the wake callback."""
+        with self._finished_lock:
+            if wid not in self._finished_workers:
+                self._finished_workers.append(wid)
+        cb = self.on_worker_done
+        if cb:
+            try:
+                cb(wid)
+            except Exception:
+                pass
+
+    def take_finished_workers(self) -> list[str]:
+        """Drain the ids of workers that finished since the last check (each surfaced
+        exactly once). The REPL hands these back to the orchestrator."""
+        with self._finished_lock:
+            ids, self._finished_workers = self._finished_workers, []
+        return ids
+
+    def requeue_finished(self, ids: list[str]) -> None:
+        """Put back ids drained by take_finished_workers but not yet handed back (e.g.
+        more than one finished at once and only the first is being processed now)."""
+        with self._finished_lock:
+            self._finished_workers = list(ids) + self._finished_workers
+
+    def worker_status(self, wid: str = "") -> str:
+        if not self.workers:
+            return "No workers have been delegated yet."
+        if wid:
+            w = self.workers.get(wid)
+            if w is None:
+                return f"No worker '{wid}'. Known workers: {', '.join(self.workers)}"
+        else:
+            w = list(self.workers.values())[-1]  # most recent
+        return w.status_report()
 
     # -- persistence ---------------------------------------------------------
 
@@ -274,7 +381,8 @@ class Agent:
         result = self.client.chat(self.conv.wire_messages(), self.tool_schemas,
                                   max_tokens=self.cfg.max_output_tokens,
                                   reasoning_effort=self.effort, temperature=self.cfg.temperature,
-                                  sampling=self._sampling(), handlers=handlers)
+                                  sampling=self._sampling(), handlers=handlers,
+                                  should_stop=self.interrupt.is_set)
         msg = result.to_message()
         # A tool call cut off at the token limit has invalid-JSON arguments.
         # Left in history, the server 500s re-parsing it on the next request, so
@@ -298,14 +406,30 @@ class Agent:
         summary = result.content.strip() or result.reasoning.strip()
         if not summary:
             raise RuntimeError("compaction failed: model returned an empty summary")
-        # Re-inject the coverage/findings tracker verbatim so a lossy summary can't
-        # drop the endpoint inventory or partial findings — the usual cause of
-        # missed vulns across compactions.
+        # Re-inject the coverage/findings tracker AND the action journal verbatim so
+        # a lossy summary can't drop the endpoint inventory, partial findings, or the
+        # exact record of what was done — the usual cause of missed vulns and repeated
+        # work across compactions.
         brief = self.engagement.render_brief()
+        jdigest = self.journal.render_digest() if self.cfg.journal else ""
+        extra = "\n\n".join(x for x in (brief, jdigest) if x)
         est = (estimate_tokens(self.conv.system_prompt) + estimate_tokens(json.dumps(self.tool_schemas))
-               + estimate_tokens(summary) + estimate_tokens(task) + estimate_tokens(brief))
-        self.conv.reset_with_summary(summary, task, est, extra=brief)
+               + estimate_tokens(summary) + estimate_tokens(task) + estimate_tokens(extra))
+        self.conv.reset_with_summary(summary, task, est, extra=extra)
+        if self.cfg.journal and self.cfg.journal_memory_flush and not self.journal.is_empty:
+            self._flush_journal_to_memory()
         self.ui.notice(f"Compacted: {before:,} -> ~{self.conv.tokens:,} tokens")
+
+    def _flush_journal_to_memory(self) -> None:
+        """Distill the action journal into persistent memory so the operation record
+        outlives this session — the index line surfaces in the next session's system
+        prompt. Best-effort: never fail a compaction over a memory write."""
+        try:
+            title = self.title or self.session_id
+            desc = f"Operation log ({len(self.journal.entries)} actions): {title}"
+            self.memory.save(f"op-{self.session_id}", desc, self.journal.render_digest(limit=120))
+        except Exception:
+            pass
 
     def _ensure_budget(self) -> None:
         # Only compact if the context grew meaningfully since the last compaction;
@@ -348,9 +472,14 @@ class Agent:
 
     # -- main loop -----------------------------------------------------------
 
+    def request_interrupt(self) -> None:
+        """Ask the current turn to stop (safe to call from another thread)."""
+        self.interrupt.set()
+
     def run_turn(self, user_text: str) -> str:
         if not self.title:
             self.title = " ".join(user_text.split())[:70]
+        self.interrupt.clear()  # a stale signal must not kill a fresh turn
         self.conv.add({"role": "user", "content": user_text}, estimate_tokens(user_text))
         try:
             return self._loop()
@@ -361,9 +490,19 @@ class Agent:
         errors = 0
         nudges = 0
         for _ in range(self.cfg.max_steps):
+            if self.interrupt.is_set():  # e.g. set during the previous step's tool run
+                self.conv.repair_after_interrupt()
+                self.ui.notice("Interrupted — your turn.")
+                return ""
             self._ensure_budget()
             result = self._call_model()
             self.save()
+            if self.interrupt.is_set() or result.finish_reason == "interrupted":
+                # Mid-stream stop: keep the partial assistant message but answer any
+                # tool calls it began, so the saved history stays valid for next turn.
+                self.conv.repair_after_interrupt()
+                self.ui.notice("Interrupted — your turn.")
+                return ""
             if result.finish_reason == "length":
                 self.ui.notice("Response hit the output limit and was cut off.")
             if not result.tool_calls:
@@ -372,6 +511,7 @@ class Agent:
                     continue
                 return result.content
             denied = False
+            self._just_launched_worker = None
             for call in result.tool_calls:
                 if call["id"] in self._broken_calls:
                     res = ToolResult(
@@ -385,7 +525,20 @@ class Agent:
                     res, denied = self._run_tool(call)
                 self.conv.add({"role": "tool", "tool_call_id": call["id"], "content": res.text},
                               estimate_tokens(res.text))
+                if self.cfg.journal:
+                    fn = call["function"]
+                    self.journal.record(fn["name"], fn.get("arguments", ""), res.ok, res.text)
                 errors = 0 if res.ok else errors + 1
+            if self._just_launched_worker:
+                # Launch-and-yield: hand the prompt back so the REPL stays interactive
+                # while the worker runs on its own slot in the background.
+                tail = ("I'll pick up its result and keep going the moment it's done."
+                        if self.cfg.worker_autohandback
+                        else "Ask me how it's going, or use /workers; I'll collect it when you want.")
+                self.ui.notice(
+                    f"Worker {self._just_launched_worker} is running in the background — "
+                    f"you're back at the prompt. {tail}")
+                return ""
             if denied:
                 self.ui.notice("Tool call denied; waiting for your instructions.")
                 return ""
@@ -402,6 +555,11 @@ class Agent:
 
     def _coverage_gate(self, nudges: int) -> bool:
         if self.profile.name != "pentest" or nudges >= self.MAX_COVERAGE_NUDGES:
+            return False
+        # Don't force the orchestrator to grind coverage while a worker is handling it —
+        # that made a "how's the worker doing?" check hijack into re-doing the worker's
+        # own in-flight work. Let it just report; the worker owns those items for now.
+        if any(getattr(w, "state", "") == "running" for w in self.workers.values()):
             return False
         todo = self.engagement.todo()
         if not todo:

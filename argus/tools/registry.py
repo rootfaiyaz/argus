@@ -24,6 +24,8 @@ class ToolContext:
     skills: "SkillLibrary"
     memory: "Memory"
     engagement: "object | None" = None  # set per-session by the Agent
+    journal: "object | None" = None     # set per-session by the Agent
+    agent: "object | None" = None       # set by the Agent; lets delegate() spawn workers
 
 
 @dataclass
@@ -60,7 +62,8 @@ def tool(name: str, description: str, properties: dict, required: list[str] | No
 
 def all_tools() -> dict[str, Tool]:
     # Import modules for their registration side effects.
-    from argus.tools import engagement_tools, fs, meta, search, shell  # noqa: F401
+    from argus.tools import (engagement_tools, fs, meta, search,  # noqa: F401
+                             shell, worker_tools)
     return dict(_REGISTRY)
 
 

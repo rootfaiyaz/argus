@@ -110,6 +110,12 @@ class Conversation:
                 return m["content"]
         return ""
 
+    def last_assistant_text(self) -> str:
+        for m in reversed(self.messages):
+            if m["role"] == "assistant" and m.get("content"):
+                return m["content"]
+        return ""
+
     def reset_with_summary(self, summary: str, task: str, est_tokens: int, extra: str = "") -> None:
         """Replace history with system prompt + summary. est_tokens covers both.
 

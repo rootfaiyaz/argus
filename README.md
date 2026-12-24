@@ -193,8 +193,9 @@ flowchart TB
 - **Python ≥ 3.11** (the installer prefers 3.11–3.13; it'll use `uv`, else `pipx`, else a venv)
 - Python dependencies (installed automatically):
   - `httpx` ≥ 0.27 — HTTP/SSE client for the model server
-  - `rich` ≥ 13.7 — the terminal UI
+  - `rich` ≥ 13.7 — renderables (markdown, syntax, diffs, tables)
   - `prompt_toolkit` ≥ 3.0 — input, key bindings, completion
+  - `textual` ≥ 0.80 — the experimental `--tui` mode
 - Recommended installer tool: **[`uv`](https://docs.astral.sh/uv/)** (or `pipx`) — optional but
   the smoothest path
 
@@ -388,7 +389,7 @@ backend-specific).
 
 ```sh
 cd ~/some-project
-argus                 # new session
+argus                 # new session (scrolling REPL)
 argus -c              # continue the latest session in this folder
 argus -r              # pick a session to resume
 argus -r 20261127-1   # resume by id (prefix is fine)
@@ -396,10 +397,13 @@ argus -p "fix the failing test"   # one-shot; prints the session id to continue
 argus --yolo          # no permission prompts
 argus --effort high   # more thinking: smarter but slower
 argus --profile pentest   # security-testing role (see Profiles)
+argus --tui           # experimental full-screen TUI (conversation + worker sidebar)
 ```
 
 Keys: Enter sends, Esc+Enter or Ctrl-J adds a newline, Tab completes `/commands`, Ctrl-C
 interrupts a reply, Ctrl-O expands thinking, and Ctrl-D exits (the session is saved).
+Delegate background **workers** with the orchestrator and watch them with `/workers`,
+`/attach <id>`, `/tell`, and `/stop`.
 
 | Command | |
 |---|---|
@@ -423,7 +427,7 @@ long prompt you get a progress bar with speed and time left.
 - **Model runtime:** llama.cpp `llama-server`, OpenAI-compatible API, streaming SSE, prompt
   caching + KV-cache slot save/restore.
 - **Language:** Python ≥ 3.11.
-- **Libraries:** `httpx` (HTTP/SSE), `rich` (TUI, markdown, syntax, live), `prompt_toolkit`
+- **Libraries:** `httpx` (HTTP/SSE), `rich` (markdown, syntax, live), `prompt_toolkit` (REPL), `textual` (`--tui`)
   (input, key bindings, completion).
 - **Packaging:** `hatchling` + `uv`; installable via `uv tool` / `pipx` / venv.
 - **Tests:** `pytest`.
