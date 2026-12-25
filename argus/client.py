@@ -109,7 +109,8 @@ class BackendInfo:
 class ChatClient(Protocol):
     def chat(self, messages: list[dict], tools: list[dict], *, max_tokens: int,
              reasoning_effort: str, temperature: float, sampling: dict | None = None,
-             handlers: StreamHandlers | None = None) -> ChatResult: ...
+             handlers: StreamHandlers | None = None,
+             should_stop: Callable[[], bool] | None = None) -> ChatResult: ...
 
     def count_tokens(self, text: str) -> int: ...
 
@@ -124,8 +125,12 @@ class ServerError(RuntimeError):
 
 class LlamaClient:
     def __init__(self, base_url: str, timeout: float = 3600.0,
-                 template_kwargs: dict | None = None):
+                 template_kwargs: dict | None = None, id_slot: int = 0):
         self.base_url = base_url.rstrip("/")
+        # Which llama-server slot this client targets. The orchestrator uses 0;
+        # background workers use 1 (needs the server started with --parallel 2),
+        # so both keep a warm KV prefix instead of fighting over one slot.
+        self.id_slot = id_slot
         # Extra chat-template kwargs (e.g. {"enable_thinking": true} for Qwen),
         # merged alongside reasoning_effort on every request.
         self.template_kwargs = template_kwargs or {}
@@ -181,7 +186,7 @@ class LlamaClient:
             return 0
 
     def chat(self, messages, tools, *, max_tokens, reasoning_effort, temperature,
-             sampling=None, handlers=None) -> ChatResult:
+             sampling=None, handlers=None, should_stop=None) -> ChatResult:
         handlers = handlers or StreamHandlers()
         ctk = {"reasoning_effort": reasoning_effort, **self.template_kwargs}
         # If we've already learned what this model's template accepts, clamp up
@@ -189,7 +194,7 @@ class LlamaClient:
         if self._supported_efforts and ctk.get("reasoning_effort") not in self._supported_efforts:
             ctk["reasoning_effort"] = _closest_effort(ctk["reasoning_effort"], self._supported_efforts)
         try:
-            return self._send(messages, tools, max_tokens, temperature, ctk, sampling, handlers)
+            return self._send(messages, tools, max_tokens, temperature, ctk, sampling, handlers, should_stop)
         except ServerError as e:
             # Some templates (e.g. Qwen) accept only a subset of effort levels and
             # raise a 500 otherwise. Learn the supported set and retry once with
@@ -199,16 +204,17 @@ class LlamaClient:
                 raise
             self._supported_efforts = supported
             ctk = {**ctk, "reasoning_effort": _closest_effort(ctk["reasoning_effort"], supported)}
-            return self._send(messages, tools, max_tokens, temperature, ctk, sampling, handlers)
+            return self._send(messages, tools, max_tokens, temperature, ctk, sampling, handlers, should_stop)
 
-    def _send(self, messages, tools, max_tokens, temperature, ctk, sampling, handlers) -> ChatResult:
+    def _send(self, messages, tools, max_tokens, temperature, ctk, sampling, handlers,
+              should_stop=None) -> ChatResult:
         body = {
             "messages": messages,
             "tools": tools or None,
             "stream": True,
             "return_progress": True,
             "cache_prompt": True,
-            "id_slot": 0,
+            "id_slot": self.id_slot,
             "max_tokens": max_tokens,
             "temperature": temperature,
             "chat_template_kwargs": ctk,
@@ -219,7 +225,7 @@ class LlamaClient:
             if r.status_code != 200:
                 r.read()
                 raise ServerError(f"HTTP {r.status_code}: {r.text[:500]}")
-            return accumulate(_sse_events(r.iter_lines()), handlers)
+            return accumulate(_sse_events(r.iter_lines()), handlers, should_stop)
 
 
 def _sse_events(lines: Iterator[str]) -> Iterator[dict]:
@@ -235,12 +241,21 @@ def _sse_events(lines: Iterator[str]) -> Iterator[dict]:
         yield event
 
 
-def accumulate(events: Iterator[dict], handlers: StreamHandlers) -> ChatResult:
-    """Fold streamed chunks into a ChatResult, firing handlers as data arrives."""
+def accumulate(events: Iterator[dict], handlers: StreamHandlers,
+               should_stop: Callable[[], bool] | None = None) -> ChatResult:
+    """Fold streamed chunks into a ChatResult, firing handlers as data arrives.
+
+    If should_stop() goes true mid-stream, stop reading and return what we have so
+    far with finish_reason='interrupted' — closing the stream aborts generation
+    server-side. This is how a background turn gets interrupted without an exception.
+    """
     res = ChatResult()
     calls: dict[int, dict] = {}
     content, reasoning = [], []
     for ev in events:
+        if should_stop is not None and should_stop():
+            res.finish_reason = "interrupted"
+            break
         if "prompt_progress" in ev:
             p = ev["prompt_progress"]
             handlers.on_progress(Progress(p.get("total", 0), p.get("cache", 0),

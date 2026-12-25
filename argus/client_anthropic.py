@@ -126,7 +126,7 @@ class AnthropicClient:
                            context_window=self.context_window or DEFAULT_CONTEXT_WINDOW)
 
     def chat(self, messages, tools, *, max_tokens, reasoning_effort, temperature,
-             sampling=None, handlers=None) -> ChatResult:
+             sampling=None, handlers=None, should_stop=None) -> ChatResult:
         handlers = handlers or StreamHandlers()
         system, anthro_messages = to_anthropic_messages(messages)
         body: dict = {
@@ -151,7 +151,7 @@ class AnthropicClient:
             if r.status_code != 200:
                 r.read()
                 raise ServerError(f"HTTP {r.status_code}: {r.text[:500]}")
-            return accumulate_anthropic(_anthropic_events(r.iter_lines()), handlers)
+            return accumulate_anthropic(_anthropic_events(r.iter_lines()), handlers, should_stop)
 
 
 def _anthropic_events(lines: Iterator[str]) -> Iterator[dict]:
@@ -164,7 +164,8 @@ def _anthropic_events(lines: Iterator[str]) -> Iterator[dict]:
         yield event
 
 
-def accumulate_anthropic(events: Iterator[dict], handlers: StreamHandlers) -> ChatResult:
+def accumulate_anthropic(events: Iterator[dict], handlers: StreamHandlers,
+                         should_stop: Callable[[], bool] | None = None) -> ChatResult:
     """Fold Anthropic's SSE into a ChatResult, firing handlers as data arrives."""
     res = ChatResult()
     content, reasoning = [], []
@@ -174,6 +175,9 @@ def accumulate_anthropic(events: Iterator[dict], handlers: StreamHandlers) -> Ch
     predicted_n = 0
 
     for ev in events:
+        if should_stop is not None and should_stop():
+            res.finish_reason = "interrupted"
+            break
         etype = ev.get("type")
         if etype == "message_start":
             usage = (ev.get("message") or {}).get("usage") or {}

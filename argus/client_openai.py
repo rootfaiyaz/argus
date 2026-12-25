@@ -47,7 +47,7 @@ class OpenAIClient:
         return BackendInfo(model=self.model, context_window=self.context_window or None)
 
     def chat(self, messages, tools, *, max_tokens, reasoning_effort, temperature,
-             sampling=None, handlers=None) -> ChatResult:
+             sampling=None, handlers=None, should_stop=None) -> ChatResult:
         handlers = handlers or StreamHandlers()
         body = {
             "model": self.model,
@@ -63,4 +63,4 @@ class OpenAIClient:
             if r.status_code != 200:
                 r.read()
                 raise ServerError(f"HTTP {r.status_code}: {r.text[:500]}")
-            return accumulate(_sse_events(r.iter_lines()), handlers)
+            return accumulate(_sse_events(r.iter_lines()), handlers, should_stop)

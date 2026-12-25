@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -22,6 +23,9 @@ _SEV_ORDER = {s: i for i, s in enumerate(SEVERITIES)}  # higher index = more sev
 class Engagement:
     def __init__(self, path: Path):
         self.path = path
+        # Shared between the orchestrator and a background worker, so mutations
+        # and saves are guarded by a lock.
+        self._lock = threading.Lock()
         self.coverage: list[dict] = []   # {item, status, note}
         self.findings: list[dict] = []   # {title, severity, evidence, repro, recommendation}
         if path.exists():
@@ -48,17 +52,18 @@ class Engagement:
         if status not in COVERAGE_STATUSES:
             raise ValueError(f"status must be one of {COVERAGE_STATUSES}")
         item = item.strip()
-        for row in self.coverage:
-            if row["item"] == item:
-                row["status"] = status
-                if note:
-                    row["note"] = note.strip()
-                self._save()
-                return row
-        row = {"item": item, "status": status, "note": note.strip()}
-        self.coverage.append(row)
-        self._save()
-        return row
+        with self._lock:
+            for row in self.coverage:
+                if row["item"] == item:
+                    row["status"] = status
+                    if note:
+                        row["note"] = note.strip()
+                    self._save()
+                    return row
+            row = {"item": item, "status": status, "note": note.strip()}
+            self.coverage.append(row)
+            self._save()
+            return row
 
     def add_finding(self, title: str, severity: str, evidence: str,
                     repro: str = "", recommendation: str = "") -> dict:
@@ -66,9 +71,10 @@ class Engagement:
             raise ValueError(f"severity must be one of {SEVERITIES}")
         f = {"title": title.strip(), "severity": severity, "evidence": evidence.strip(),
              "repro": repro.strip(), "recommendation": recommendation.strip()}
-        self.findings.append(f)
-        self._save()
-        return f
+        with self._lock:
+            self.findings.append(f)
+            self._save()
+            return f
 
     # -- queries -------------------------------------------------------------
 

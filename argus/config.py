@@ -100,6 +100,25 @@ class Config:
     # Extra kwargs merged into the llama chat template (e.g. {"enable_thinking":
     # true} for Qwen). Ignored by the openai/anthropic backends.
     chat_template_kwargs: dict = field(default_factory=dict)
+    # Action journal: a durable, structured log of every tool call, re-injected
+    # verbatim at compaction so the lossy summary can't drop what was actually
+    # done. Harness-side bookkeeping — costs no model tokens during a turn.
+    journal: bool = True
+    # Also distill the journal into persistent memory at each compaction, so the
+    # operation record survives into later sessions.
+    journal_memory_flush: bool = True
+    # Reasoning effort for background workers (mechanical execution, so kept low by
+    # default while the orchestrator can run higher). Needs llama-server --parallel 2
+    # for workers to get their own warm slot.
+    worker_effort: str = "low"
+    # Step budget for one worker (0 = fall back to max_steps). A worker that hits it
+    # doesn't die — it writes a structured handoff report so the orchestrator can
+    # resume it (delegate continue_from=...). Keep it modest; resume is cheap.
+    worker_max_steps: int = 0
+    # When a worker finishes, hand its report back to the orchestrator automatically
+    # (no operator prompt needed) so the engagement continues on its own. The REPL
+    # wakes, injects the report, and runs a turn. Off = you ask /workers yourself.
+    worker_autohandback: bool = True
 
     @property
     def skills_dirs(self) -> list[Path]:
@@ -128,6 +147,10 @@ class Config:
     @property
     def outputs_dir(self) -> Path:
         return Path.cwd() / ".argus" / "outputs"
+
+    @property
+    def journal_dir(self) -> Path:
+        return self.home_dir / "journal"
 
 
 def apply_env(cfg: Config, environ: dict) -> None:
